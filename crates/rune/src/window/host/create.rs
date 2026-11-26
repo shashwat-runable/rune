@@ -159,7 +159,13 @@ impl Host {
             rt.host.document_edited.mark_applied();
         }
         #[cfg(target_os = "macos")]
-        let drop_target = crate::platform::macos::drop::install(&window);
+        let drop_target = {
+            let handle = self.native_handle.clone();
+            crate::platform::macos::drop::install(
+                &window,
+                std::sync::Arc::new(move || handle.send(|_| crate::window::WakeEvent::FileDrop)),
+            )
+        };
         if self.options.click_through {
             if let Err(error) = window.set_cursor_hittest(false) {
                 eprintln!("click-through unavailable for {}: {error}", self.native_handle.key());

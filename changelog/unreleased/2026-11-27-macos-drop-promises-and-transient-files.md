@@ -1,0 +1,1 @@
+- macOS file drops now prefer `NSFilePromiseReceiver` over a `public.file-url` on the same item, fall back to image data when a `public.file-url` cannot be resolved, snapshot ephemeral `TemporaryItems` / `NSIRD_*` files into `rune-drops` before `-performDragOperation:` returns, and wake the event loop with `WakeEvent::FileDrop` when an asynchronous file promise completes.

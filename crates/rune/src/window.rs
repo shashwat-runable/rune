@@ -205,8 +205,8 @@ pub(crate) enum WakeEvent {
     /// Windows: `WM_EXITSIZEMOVE` arrived on a window using `RUNE_RESIZE_SYNC` (`resize_sync`).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     ResizeSync(usize),
-    /// Wayland: native `wl_data_device` drop events or pipe reads are ready for `Host::flush_files`.
-    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    /// Wayland / macOS: native drop events, file promises or pipe reads are ready for `Host::flush_files`.
+    #[cfg_attr(not(all(unix, not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     FileDrop,
     /// Wayland: a live layer surface already has events queued in libwayland from a mid-turn read;
     /// wakes the immediate next turn so `about_to_wait` drains it without entering `ControlFlow::Poll`.

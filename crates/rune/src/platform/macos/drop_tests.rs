@@ -57,6 +57,44 @@ fn a_promise_is_named_for_its_type() {
 }
 
 #[test]
+fn a_promise_wins_over_a_file_url_beside_it() {
+    let Some(pb) = board(&[&[
+        (FILE_URL, b"file:///tmp/TemporaryItems/NSIRD_screencaptureui_abc/Screenshot.png"),
+        ("com.apple.NSFilePromiseItemMetaData", b"x"),
+        (PROMISED_TYPE, b"public.png"),
+    ]]) else { return };
+    assert_eq!(found(&pb), [Item::Promise(Some("png"))]);
+}
+
+#[test]
+fn unresolvable_file_url_falls_back_to_image() {
+    let Some(pb) = board(&[&[(FILE_URL, b"https://example.com/a.png"), ("public.png", &png())]]) else { return };
+    assert_eq!(found(&pb), [Item::Image("public.png", "png")]);
+}
+
+#[test]
+fn ephemeral_drop_paths_are_detected_and_snapshotted() {
+    assert!(is_ephemeral_file(Path::new("/tmp/TemporaryItems/NSIRD_screencaptureui_123/Screenshot.png")));
+    assert!(is_ephemeral_file(Path::new("/tmp/NSIRD_preview_xyz/Shot.png")));
+    assert!(!is_ephemeral_file(Path::new("/tmp/Desktop/Screenshot.png")));
+
+    let staging = drop_dir().unwrap().join("NSIRD_screencaptureui_test");
+    std::fs::create_dir_all(&staging).unwrap();
+    let src = staging.join("Screenshot 2026-11-27 at 1.00.00\u{202F}AM.png");
+    let data = png();
+    std::fs::write(&src, &data).unwrap();
+
+    let dest_dir = drop_dir().unwrap();
+    let kept = snapshot_ephemeral(&src, &dest_dir).expect("ephemeral file snapshots into drop_dir");
+    assert_eq!(kept.file_name(), src.file_name());
+    std::fs::remove_file(&src).unwrap();
+    assert_eq!(std::fs::read(&kept).unwrap(), data);
+
+    std::fs::remove_dir_all(staging.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(dest_dir).unwrap();
+}
+
+#[test]
 fn hover_paths_stand_in_for_files_to_come() {
     assert_eq!(Item::File("/tmp/a.txt".into()).hover_path(), PathBuf::from("/tmp/a.txt"));
     assert_eq!(Item::Promise(Some("png")).hover_path(), PathBuf::from("File.png"));
@@ -154,7 +192,7 @@ fn the_operation_follows_the_source() {
 #[test]
 fn moves_coalesce_and_steps_track_the_drag() {
     let key = 0xd0d0;
-    let _guard = register(key);
+    let _guard = register(key, None);
     push(key, FileStep::Enter(vec!["a".into()], Some((1.0, 1.0))));
     push(key, FileStep::Move((2.0, 2.0)));
     push(key, FileStep::Move((3.0, 3.0)));
@@ -172,7 +210,9 @@ fn moves_coalesce_and_steps_track_the_drag() {
 #[test]
 fn dropping_guard_prunes_view_and_rejects_stale_promises_on_recycled_address() {
     let key = 0xd0d1;
-    let first = register(key);
+    let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let woke_first = Arc::clone(&woke);
+    let first = register(key, Some(Arc::new(move || { woke_first.fetch_add(1, std::sync::atomic::Ordering::Relaxed); })));
     let stale_token = first.token;
     push(key, FileStep::Enter(vec!["stale".into()], Some((1.0, 1.0))));
     assert!(over(key));
@@ -181,22 +221,26 @@ fn dropping_guard_prunes_view_and_rejects_stale_promises_on_recycled_address() {
     assert!(DESTS.with(|d| !d.borrow().contains_key(&key)), "dropping the guard must prune DESTS");
     assert!(!over(key));
 
-    // A late promise arriving after the window closed must not re-insert into DESTS.
+    // A late promise arriving after the window closed must not re-insert into DESTS or wake.
     push_for(key, stale_token, FileStep::Drop(vec!["late".into()], Some((2.0, 2.0))));
     assert!(DESTS.with(|d| !d.borrow().contains_key(&key)));
+    assert_eq!(woke.load(std::sync::atomic::Ordering::Relaxed), 0);
 
     // A new window allocated at the same content view address starts clean and ignores the
     // closed window's late promise.
-    let second = register(key);
+    let woke_second = Arc::clone(&woke);
+    let second = register(key, Some(Arc::new(move || { woke_second.fetch_add(1, std::sync::atomic::Ordering::Relaxed); })));
     assert_ne!(second.token, stale_token);
     assert!(!over(key));
     assert!(take_key(key).is_empty());
 
     push_for(key, stale_token, FileStep::Drop(vec!["late".into()], Some((2.0, 2.0))));
     assert!(take_key(key).is_empty());
+    assert_eq!(woke.load(std::sync::atomic::Ordering::Relaxed), 0);
 
     push_for(key, second.token, FileStep::Drop(vec!["fresh".into()], Some((4.0, 5.0))));
     assert_eq!(take_key(key), [FileStep::Drop(vec!["fresh".into()], Some((4.0, 5.0)))]);
+    assert_eq!(woke.load(std::sync::atomic::Ordering::Relaxed), 1);
 
     drop(second);
     assert!(DESTS.with(|d| !d.borrow().contains_key(&key)));
