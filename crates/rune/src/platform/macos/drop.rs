@@ -18,6 +18,7 @@ use objc2::{class, msg_send, sel};
 use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSView};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSPoint, NSString, NSURL};
 
+use crate::Waker;
 use crate::platform::macos::{has_subclass, kvo_observed};
 use crate::window::FileStep;
 
@@ -28,6 +29,8 @@ struct Dest {
     steps: Vec<FileStep>,
     /// A drag this view takes is over it.
     over: bool,
+    /// Wakes the event loop when an asynchronous file promise completes off-turn.
+    wake: Option<Waker>,
 }
 
 thread_local! {
@@ -49,14 +52,14 @@ impl Drop for DropTarget {
     }
 }
 
-fn register(key: usize) -> DropTarget {
+fn register(key: usize, wake: Option<Waker>) -> DropTarget {
     let token = NEXT_TOKEN.with(|n| {
         let next = n.get();
         n.set(next.wrapping_add(1).max(1));
         next
     });
     DESTS.with(|d| {
-        d.borrow_mut().insert(key, Dest { token, steps: Vec::new(), over: false });
+        d.borrow_mut().insert(key, Dest { token, steps: Vec::new(), over: false, wake });
     });
     DropTarget { key, token }
 }
@@ -134,7 +137,7 @@ unsafe fn subclass_view(view: &AnyObject) -> bool {
 
 /// The content view of `window` takes drags of files, file promises and image data. The
 /// returned guard removes the view's entry from `DESTS` when the window goes.
-pub(crate) fn install(window: &winit::window::Window) -> Option<DropTarget> {
+pub(crate) fn install(window: &winit::window::Window, wake: Waker) -> Option<DropTarget> {
     let view = crate::platform::macos::content_view(window)?;
     let key = Retained::as_ptr(&view) as usize;
     // SAFETY: main thread (windows are created there), on winit's live content view.
@@ -144,7 +147,7 @@ pub(crate) fn install(window: &winit::window::Window) -> Option<DropTarget> {
         }
         view.registerForDraggedTypes(&NSArray::from_retained_slice(&registered_types()));
     }
-    Some(register(key))
+    Some(register(key, Some(wake)))
 }
 
 /// The steps of drags over `window` since the last call.
@@ -176,11 +179,15 @@ fn push(key: usize, step: FileStep) {
 }
 
 fn push_for(key: usize, token: u64, step: FileStep) {
-    DESTS.with(|d| {
-        if let Some(dest) = d.borrow_mut().get_mut(&key).filter(|dest| dest.token == token) {
-            push_into(dest, step);
-        }
+    let wake = DESTS.with(|d| {
+        let mut d = d.borrow_mut();
+        let dest = d.get_mut(&key).filter(|dest| dest.token == token)?;
+        push_into(dest, step);
+        dest.wake.clone()
     });
+    if let Some(wake) = wake {
+        wake();
+    }
 }
 
 fn token(key: usize) -> Option<u64> {
@@ -214,18 +221,23 @@ fn operation(mask: usize) -> usize {
 }
 
 /// What each item of `pb` gives a drop, in order. An item that gives nothing is left out.
+/// File promises take precedence over `public.file-url` so a source that places both a promise
+/// and a transient staging URL still delivers through `NSFilePromiseReceiver`.
 unsafe fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)> {
     let promises: Vec<String> = promise_types().iter().map(|t| t.to_string()).collect();
     let Some(list) = pb.pasteboardItems() else { return Vec::new() };
     list.to_vec().into_iter().filter_map(|item| {
         let types: Vec<String> = item.types().iter().map(|t| t.to_string()).collect();
         let has = |t: &str| types.iter().any(|x| x == t);
-        let found = if has(FILE_URL) {
-            let url = item.stringForType(&NSString::from_str(FILE_URL))?;
-            file_path(&url).map(Item::File)
-        } else if types.iter().any(|t| promises.contains(t)) {
+        let found = if types.iter().any(|t| promises.contains(t)) {
             let uti = item.stringForType(&NSString::from_str(PROMISED_TYPE)).map(|s| s.to_string());
             Some(Item::Promise(uti.as_deref().and_then(extension)))
+        } else if let Some(path) = has(FILE_URL)
+            .then(|| item.stringForType(&NSString::from_str(FILE_URL)))
+            .flatten()
+            .and_then(|url| file_path(&url))
+        {
+            Some(Item::File(path))
         } else {
             IMAGES.iter().find(|(t, _)| has(t)).map(|&(t, ext)| Item::Image(t, ext))
         };
@@ -270,6 +282,42 @@ fn drop_dir() -> Option<PathBuf> {
 fn free_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     (1..).map(|i| dir.join(if i == 1 { format!("{stem}.{ext}") } else { format!("{stem} {i}.{ext}") }))
         .find(|p| !p.exists()).unwrap_or_else(|| dir.join(format!("{stem}.{ext}")))
+}
+
+/// Whether `path` sits inside a macOS drag-staging temporary folder (`TemporaryItems` or an
+/// `NSIRD_*` item-provider folder) that the drag source deletes once `-performDragOperation:`
+/// returns `YES`.
+fn is_ephemeral_file(path: &Path) -> bool {
+    path.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy();
+        name == "TemporaryItems" || name.starts_with("NSIRD_")
+    })
+}
+
+/// Keeps an ephemeral dragged file alive in `dir` before `-performDragOperation:` returns,
+/// preserving its filename. Hard-links on the same volume to avoid copying bytes, falling back
+/// to a copy for regular files across volumes.
+fn snapshot_ephemeral(path: &Path, dir: &Path) -> Option<PathBuf> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy();
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], &name[dot + 1..]),
+        _ => (name.as_ref(), ""),
+    };
+    let target = if ext.is_empty() {
+        (1..).map(|i| dir.join(if i == 1 { stem.to_owned() } else { format!("{stem} {i}") }))
+            .find(|p| !p.exists())
+            .unwrap_or_else(|| dir.join(stem))
+    } else {
+        free_name(dir, stem, ext)
+    };
+    std::fs::hard_link(path, &target)
+        .or_else(|_| std::fs::copy(path, &target).map(|_| ()))
+        .ok()
+        .map(|()| target)
 }
 
 /// The name an image takes from the URL it came from, if the item has one (a browser's image).
@@ -380,7 +428,15 @@ unsafe extern "C" fn perform(this: &AnyObject, _: Sel, info: &AnyObject) -> Bool
             let mut promised = false;
             for (item, found) in &items {
                 match found {
-                    Item::File(path) => paths.push(path.clone()),
+                    Item::File(path) => {
+                        if is_ephemeral_file(path) {
+                            if dir.is_none() { dir = drop_dir(); }
+                            let kept = dir.as_deref().and_then(|d| snapshot_ephemeral(path, d)).unwrap_or_else(|| path.clone());
+                            paths.push(kept);
+                        } else {
+                            paths.push(path.clone());
+                        }
+                    }
                     Item::Image(kind, ext) => {
                         if dir.is_none() { dir = drop_dir(); }
                         if let Some(path) = dir.as_deref().and_then(|d| write_image(item, kind, ext, d)) { paths.push(path); }
